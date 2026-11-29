@@ -33,6 +33,6 @@
 
 ## 3. RTL 模块物理划分
 - `u_partition_c`：包含 `u_NV_NVDLA_cdma`、`u_NV_NVDLA_cbuf`、`u_NV_NVDLA_csc`。
-- `u_partition_ma` / `u_partition_mb`：包含 CMAC-A 与 CMAC-B（各 16×16 乘法阵列）。
+- `u_partition_ma` / `u_partition_mb`：包含 CMAC-A 与 CMAC-B（各 8×64 乘法阵列，合计 16×64 = 1024 个 INT16 乘法器）。
 - `u_partition_a`：包含 `u_NV_NVDLA_cacc`（16-to-1 加法树与累加器）。
 - `u_partition_o`：包含 `u_NV_NVDLA_sdp`（后处理引擎与回写 MCIF）。
