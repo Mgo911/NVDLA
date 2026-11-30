@@ -377,6 +377,9 @@ dump_mem 0x80400000 0x20 ...   # 比对 32 字节 Golden 结果
 
    - 从 `NV_NVDLA_CMAC_CORE_MAC_mul.v`（L41-42）可以看到，每个乘法器 `u_mul` 都输出两个 32-bit 端口：`res_a`（Sum 和向量）与 `res_b`（Carry 进位向量）；
    - 为了砍掉 64 个乘法器末端的高延迟进位链，硬件不先做合并，而是直接把 $64\times 2 = 128$ 个临时向量送入后级 `NV_DW02_tree` 无进位压缩树中统一归约，直到全树最末端才做唯一一次进位相加。
+   - **为什么 Level 0 把每 4 个相邻乘法器的 `(Sum, Carry)` 混在一起（4 Sum + 4 Carry），而不是把 64 个 Sum 和 64 个 Carry 分开？**
+     - **物理布局布线无交叉**：`sum` 和 `carry` 是同一个 `u_mul` 紧挨着同时吐出的一对输出（见 `NV_NVDLA_CMAC_CORE_mac.v` L4714 `pp_in_l0n00`）。相邻 4 个乘法器的 4 对 `(Sum, Carry)` 就近直连进旁边的 `u_tree_l0n00`，走线极短；若强行把 64 个 `sum` 和 64 个 `carry` 拆成两堆，交错线束必须跨越整个阵列互相穿插，会在版图上制造大量**布线交叉（Routing Crossovers）、拥塞与长线延时**；
+     - **通道边界干净**：成对绑进同一棵子树后，每棵子树完整代表连续 4 个通道的部分和，既方便后 32 通道零输入时整棵子树门控静默，也方便 Winograd 模式按通道组干净切分。
 2. **5 级树形压缩归约与 3 级流水线划分**（对照 `NV_NVDLA_CMAC_CORE_mac.v` L4935-10386）：
 
 ```text
@@ -400,7 +403,7 @@ dump_mem 0x80400000 0x20 ...   # 比对 32 字节 Golden 结果
 
 - **行内乘法与加法树关键观测信号**（位于 `top.nvdla_top.u_partition_ma/mb.u_NV_NVDLA_cmac.u_core.u_mac_0 ~ 7`）：
   - `res_a[31:0]` / `res_b[31:0]`：64 个 `u_mul` 各自吐出的 Carry-Save Sum/Carry 对（共 128 个临时向量）；
-  - `pp_pvld_d1`、`pp_pvld_d2`、`pp_pvld_d3`：5 级 CSA 加法树的 3 级流水有效脉冲；
+  - `pp_pvld_d1[16:0]`、`pp_pvld_d2[4:0]`、`pp_pvld_d3[1:0]`：5 级 CSA 加法树的流水有效脉冲（拆成多 bit 是 ASIC 综合**寄存器复制打散扇出**技巧，最高位留 1 bit 向下传递；且 `d2` 到 `d3` 为**纯组合直连**，同拍拉高，第 3 拍触发器打在出口 `mac_out_pvld` 上）；
   - `pp_out_l4n0_0_d3` / `pp_out_l4n0_1_d3`：Level 4 压缩后剩余的最后 1 对 Sum/Carry；
   - `sop_0[37:0]` / `mac_out_data[175:0]`：末端相加合并后的单核 32 通道累加和。
 
