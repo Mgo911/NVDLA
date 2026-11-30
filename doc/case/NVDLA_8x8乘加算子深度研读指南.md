@@ -374,6 +374,14 @@ dump_mem 0x80400000 0x20 ...   # 比对 32 字节 Golden 结果
   mac_out_data[43:0] (单核单拍 32 通道内积之和，16 核同步送入 CACC)
 ```
 
+   - **两个 Core 输出的精确 `valid` 与 `data` 信号清单**（在 `NV_NVDLA_cmac.v` 出口及 `NV_nvdla.v` 顶层互联）：
+
+     | Core 归属 | 对应卷积核 | Valid 与掩码信号 | Data 输出信号（8 组 × 176-bit，INT16 普通卷积取 `[43:0]`） | Verdi 层级路径 |
+     |:---|:---:|:---|:---|:---|
+     | **CMAC-A** | $K_0 \sim K_7$ | `mac2accu_pvld`<br>`mac2accu_mask[7:0]` | `mac2accu_data0[175:0]` ~ `mac2accu_data7[175:0]` | `top.nvdla_top.u_partition_ma.u_NV_NVDLA_cmac` |
+     | **CMAC-B** | $K_8 \sim K_{15}$ | `mac2accu_pvld`<br>`mac2accu_mask[7:0]` | `mac2accu_data0[175:0]` ~ `mac2accu_data7[175:0]` | `top.nvdla_top.u_partition_mb.u_NV_NVDLA_cmac` |
+     | **CACC 入口汇合** | $K_0 \sim K_{15}$ | `mac_a2accu_pvld` / `mac_b2accu_pvld`<br>`mac_a2accu_mask[7:0]` / `mac_b2accu_mask[7:0]` | `mac_a2accu_data0 ~ 7`（A 侧）<br>`mac_b2accu_data0 ~ 7`（B 侧） | `top.nvdla_top.u_partition_a.u_NV_NVDLA_cacc` |
+
    > 💡 **为什么第 1 级只算 1 次 `8-to-2` 就打拍，而第 2/3 级要连算 2 级再打拍？（时序均衡切分）**
    > 1 级 `8-to-2` 压缩器内部的组合逻辑深度约等效于 4 级全加器（FA）延迟，而 1 级 `4-to-2` 压缩器仅约 2 级全加器延迟。因此 **1 次 `8-to-2` 的延迟 $\approx$ 2 次 `4-to-2` 串联的延迟**。设计者将 `Level 1+2`、`Level 3+4` 分别合并进第 2、第 3 级流水，使得三级流水的最坏关键路径延迟高度均衡，从而最大化 CMAC 的工作主频。
 
