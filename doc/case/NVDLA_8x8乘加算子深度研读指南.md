@@ -157,11 +157,20 @@ cong
   - `D_BANK_0 (0xffff1817)`：`0x20001` $\to$ 与 CDMA 对齐（数据 $1+1=2$ 个 Bank，权重 $2+1=3$ 个 Bank）；
   - `D_OP_ENABLE_0 (0xffff1802)`（Line 221）：写入 `0x1` $\to$ 启动 CSC 序列发生器等待 CBUF 数据就绪并向 CMAC 发射。
 
-### 3. CMAC 阵列与 CACC 累加器配置（Line 125 ~ 154）
+### 3. CMAC 阵列与 CACC 累加器配置（Line 125 ~ 154, 215 ~ 220）
 
-- `D_MISC_CFG_0 (0xffff1c03 / 0xffff2003)`：配置 CMAC-A / CMAC-B 工作在 INT16 模式；
-- `D_DATAOUT_ADDR_0 (0xffff2406)`：写入输出目标缓冲地址；
-- `D_DATAOUT_SIZE_0_0 (0xffff2404)`：输出空间尺寸为 $1\times 1$。
+- **CMAC-A（`0x1cxx`）与 CMAC-B（`0x20xx`）配置**：
+  CMAC 不管内存地址、图像宽高和 Stride（全部由 CSC 调度并随数据流发来 `stripe_st/end` 控制脉冲），因此每个阵列仅需配置 3 个寄存器：
+
+  | 寄存器名 | `CMAC_A` 地址 | `CMAC_B` 地址 | 写入值 | 作用说明 |
+  |:---|:---:|:---:|:---:|:---|
+  | `S_POINTER_0` | `0xffff1c01` | `0xffff2001` | `0x0` | `producer = 0`，选中各自内部的 **`GROUP_0`** 寄存器组 |
+  | `D_MISC_CFG_0` | `0xffff1c03` | `0xffff2003` | `0x1000` | bit `[13:12]=2'b01`（**INT16** 精度），bit `[0]=0`（**Direct** 直接卷积） |
+  | `D_OP_ENABLE_0` | `0xffff1c02` | `0xffff2002` | `0x1` | Line 217/219 写入，唤醒并启动 CMAC-A / CMAC-B 阵列 |
+
+- **CACC（`0x24xx`）配置**：
+  - `D_DATAOUT_ADDR_0 (0xffff2406)`：写入输出目标缓冲地址；
+  - `D_DATAOUT_SIZE_0_0 (0xffff2404)`：输出空间尺寸为 $1\times 1$。
 
 ### 4. SDP（后处理引擎）配置（Line 155 ~ 212）
 
