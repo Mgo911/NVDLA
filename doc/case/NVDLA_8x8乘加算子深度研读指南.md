@@ -169,14 +169,30 @@ cong
   | `D_OP_ENABLE_0` | `0xffff1c02` | `0xffff2002` | `0x1` | Line 217/219 写入，唤醒并启动 CMAC-A / CMAC-B 阵列 |
 
 - **CACC（`0x24xx`）配置**：
-  - `D_DATAOUT_ADDR_0 (0xffff2406)`：写入输出目标缓冲地址；
-  - `D_DATAOUT_SIZE_0_0 (0xffff2404)`：输出空间尺寸为 $1\times 1$。
+  - `D_DATAOUT_ADDR_0 (0xffff2406)`：写入 DDR 目标地址 `0x80400000`（注：**并非写回 CBUF**；CACC 本身不直连 DDR，内部仅取该地址的 `bit[5]` 判断 32B/64B 奇偶对齐，以重排送往 SDP 的数据顺序，见 `NV_NVDLA_CACC_delivery_ctrl.v` L2534）；
+  - `D_DATAOUT_SIZE_0_0 (0xffff2404)`：输出空间尺寸为 $1\times 1$；`D_DATAOUT_SIZE_1_0 (0xffff2405)`：`0xf`（16 通道）。
 
-### 4. SDP（后处理引擎）配置（Line 155 ~ 212）
+### 4. SDP（后处理引擎）配置（Line 155 ~ 214）
 
-- `D_FEATURE_MODE_CFG_0 (0xffff2c2c)`：写入 `0x1` $\to$ 开启 Flying 模式（即数据从 CACC 直接飞流进 SDP，不落 DRAM）；
-- `D_DST_BASE_ADDR_LOW_0 (0xffff2c12)`：写入 `0x80400000` $\to$ 最终结果回写 DDR 的物理地址；
-- `D_CVT_SCALE_0 (0xffff2c31)`：写入 `0x1` $\to$ 缩放系数为 1（直通，不做截断压缩）。
+- **`SDP_RDMA` 辅助读 DMA（`0x28xx`，本用例全部关闭）**：
+  - `D_BRDMA_CFG_0 (0x280a)` / `D_NRDMA_CFG_0 (0x2810)` / `D_ERDMA_CFG_0 (0x2816)`：`0x1b` $\to$ 均设为 `DISABLE=YES`（无需从 DDR 读入 Bias/BN/EW 参数）；
+  - `D_OP_ENABLE_0 (0x2802)`（Line 213）：`0x0` $\to$ 保持关闭（`disable`）。
+- **`SDP` 主引擎（`0x2cxx`）**：
+  - **指针与 LUT**：`S_POINTER_0 (0xffff2c01)` = `0x0`（选中 `GROUP_0`）；`S_LUT_* (0x2c02 ~ 2c04)` = `0x0`（未用 LUT 查表）；
+  - **输出尺寸与 DDR 回写**：
+    - `D_DATA_CUBE_WIDTH_0 / HEIGHT_0 (0x2c0f / 2c10)` = `0x0` / `0x0`（$1\times 1$）；`D_DATA_CUBE_CHANNEL_0 (0x2c11)` = `0xf`（16 通道）；
+    - `D_DST_BASE_ADDR_LOW_0 / HIGH_0 (0xffff2c12 / 2c13)` = `0x80400000` / `0x0` $\to$ 最终结果写回 DDR 的物理基地址（4MB 处）；
+    - `D_DST_LINE_STRIDE_0 / SURFACE_STRIDE_0 (0x2c14 / 2c15)` = `0x20` / `0x20` $\to$ 行/面跨步 32 字节（$16\times 2\text{B}$）；
+    - `D_DST_DMA_CFG_0 (0x2c2d)` = `0x1`（写回外部 `MC`），`D_DST_BATCH_STRIDE_0 (0x2c2e)` = `0x0`。
+  - **工作模式与精度**：
+    - `D_FEATURE_MODE_CFG_0 (0xffff2c2c)` = `0x1` $\to$ 开启 **`FLYING_MODE=ON`**（卷积与激活融合直通，不落 DDR）、`OUTPUT_DST=MEM`、`WINOGRAD=OFF`、`BATCH=1`；
+    - `D_DATA_FORMAT_0 (0x2c2f)` = `0x5` $\to$ `INPUT_DATA=INT16, OUTPUT_DATA=INT16`。
+  - **三段式计算与 ReLU 激活（BS / BN / EW）**：
+    - `D_DP_BS_CFG_0 (0xffff2c16)` = `0x1a` $\to$ **开启 BS 级并开启 ReLU 激活**（`BS_BYPASS=NO, BS_ALU_BYPASS=YES, BS_MUL_BYPASS=YES, BS_RELU_BYPASS=NO`）；配套 `D_DP_BS_ALU_*` (`0x2c17~2c18`)、`D_DP_BS_MUL_*` (`0x2c19~2c1a`) 配为直通系数 1；
+    - `D_DP_BN_CFG_0 (0x2c1b)` = `0x1`、`D_DP_EW_CFG_0 (0x2c20)` = `0x1` $\to$ BN 与 EW 子级均旁路（Bypass）。
+  - **输出定点缩放与启动使能**：
+    - `D_CVT_OFFSET_0 (0x2c30)` = `0x0`、`D_CVT_SCALE_0 (0xffff2c31)` = `0x1`、`D_CVT_SHIFT_0 (0x2c32)` = `0x0` $\to$ 缩放系数 1（无偏移移位，执行 INT16 饱和钳位）；
+    - `D_OP_ENABLE_0 (0xffff2c0e)`（Line 211）= `0x1` $\to$ 启动 SDP 等待 CACC 飞流数据。
 
 ### 5. 触发与四级中断轮询（Line 213 ~ 240）
 
