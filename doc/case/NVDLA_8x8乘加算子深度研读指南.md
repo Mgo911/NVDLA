@@ -96,14 +96,38 @@ cong
 
 打开 `hw/verif/traces/traceplayer/conv_8x8_fc_int16/input.txn`，你可以清晰地观察到驱动这颗芯片的每一个寄存器动作：
 
-### 1. CDMA（张量 DMA）参数配置（Line 5 ~ 82）
+### 1. CDMA（张量 DMA）参数配置（Line 5 ~ 82, 223）
 
-- `D_MISC_CFG_0 (0xffff1405)`：写入 `0x11001100` $\to$ 配置输入与权重均为 **INT16** 精度；
-- `D_DATAIN_SIZE_0_0 (0xffff1407)`：写入 `0x70007` $\to$ 配置输入高宽 $H-1=7, W-1=7$（即 $8\times 8$）；
-- `D_DATAIN_SIZE_1_0 (0xffff1408)`：写入 `0x1f` $\to$ 配置输入通道 $C-1=31$（即 32 通道）；
-- `D_DAIN_ADDR_LOW_0_0 (0xffff140d)`：写入 `0x80000000` $\to$ 特征图物理地址；
-- `D_WEIGHT_ADDR_LOW_0 (0xffff141f)`：写入 `0x80100000` $\to$ 权重物理地址；
-- `D_BANK_0 (0xffff142f)`：写入 `0x20001`（寄存器采用 `N-1` 编码）$\to$ 为数据划拨 $1+1=2$ 个 CBUF Bank（Bank 0~1，可用范围 `0~511`，本算子实际仅用 `0~31` 共 32 个地址），为权重划拨 $2+1=3$ 个 Bank（Bank 2~4，从地址 `512` 起始）。
+> 💡 **CSB 路由与 `GROUP_0` 乒乓读取机制**：外部激励通过 `csb2cdma_req_pd[62:0]`（`[21:0]` 地址、`[53:22]` 数据、`[54]` 写标志）把参数写入 CDMA 内部的 `u_regfile`（`top.nvdla_top.u_partition_c.u_NV_NVDLA_cdma.u_regfile`）。`S_POINTER_0 = 0` 选中 `GROUP_0`（`u_dual_reg_d0`）后，所有参数经 `dp2reg_consumer = 0` 的 2 选 1 MUX 实时挂在 `u_dc`/`u_wt` 输入端口上，待 `D_OP_ENABLE_0 = 1` 时锁存启动。
+
+- **全局指针与工作模式**：
+  - `S_POINTER_0 (0xffff1401)`：`0x0` $\to$ `producer = 0`，选中 **`GROUP_0`（`u_dual_reg_d0`）** 写入参数；
+  - `S_ARBITER_0 (0xffff1402)`：`0x3000f` $\to$ 权重与 WMB 仲裁权重（`ARB_WEIGHT=15, ARB_WMB=3`）；
+  - `D_MISC_CFG_0 (0xffff1405)`：`0x11001100` $\to$ Direct 直接卷积模式，输入与权重均为 **INT16** 精度，无复用。
+- **特征图（Feature Map）搬运参数**：
+  - `D_DATAIN_FORMAT_0 (0xffff1406)`：`0x0` $\to$ Feature Data（Pitch Linear 格式）；
+  - `D_DATAIN_SIZE_0_0 (0xffff1407)`：`0x70007` $\to$ 输入高宽 $H-1=7, W-1=7$（即 $8\times 8$）；
+  - `D_DATAIN_SIZE_1_0 (0xffff1408)`：`0x1f` $\to$ 输入通道 $C-1=31$（即 32 通道）；
+  - `D_DAIN_RAM_TYPE_0 (0xffff140b)`：`0x1` $\to$ 从外部 MC（DDR）读取；
+  - `D_DAIN_ADDR_HIGH_0_0 / LOW_0_0 (0xffff140c / 140d)`：`0x0` / `0x80000000` $\to$ 特征图 DDR 基地址（注：寄存器内部仅存 `[31:5]` 即右移 5 位后的 27 位值 `0x400_0000`）；
+  - `D_LINE_STRIDE_0 (0xffff1410)`：`0x100` $\to$ 行跨步 256 字节；
+  - `D_SURF_STRIDE_0 (0xffff1412)`：`0x800` $\to$ 面（Surface）跨步 2048 字节；
+  - `D_DAIN_MAP_0 (0xffff1413)`：`0x10001` $\to$ `LINE_PACKED` & `SURF_PACKED`；
+  - `D_ENTRY_PER_SLICE_0 (0xffff1418)`：`0x3` $\to$ 每行占用 $3+1=4$ 个 CBUF Entry；
+  - *(其余 `D_PIXEL_OFFSET_0`、`D_DAIN_ADDR_*_1_0`、`D_BATCH_NUMBER_0`、`D_BATCH_STRIDE_0`、`D_FETCH_GRAIN_0` 均配为 `0`)*。
+- **权重（Weights）搬运参数**：
+  - `D_WEIGHT_FORMAT_0 (0xffff141a)`：`0x0` $\to$ 未压缩权重（Uncompressed）；
+  - `D_WEIGHT_SIZE_0_0 (0xffff141b)`：`0xfff` $\to$ 单核字节数减 1（$4096 - 1 = \text{0xfff}$）；
+  - `D_WEIGHT_SIZE_1_0 (0xffff141c)`：`0xf` $\to$ 卷积核数量 $K-1=15$（16 个卷积核）；
+  - `D_WEIGHT_RAM_TYPE_0 (0xffff141d)`：`0x1` $\to$ 从外部 MC（DDR）读取；
+  - `D_WEIGHT_ADDR_HIGH_0 / LOW_0 (0xffff141e / 141f)`：`0x0` / `0x80100000` $\to$ 权重 DDR 基地址（寄存器内部右移 5 位存为 `0x400_8000`）；
+  - `D_WEIGHT_BYTES_0 (0xffff1420)`：`0x10000` $\to$ 权重总字节数（64 KB）；
+  - *(压缩权重相关 `D_WGS_ADDR_*`、`D_WMB_BYTES_0` 均配为 `0`)*。
+- **CBUF 分区与预处理**：
+  - `D_BANK_0 (0xffff142f)`：`0x20001`（`N-1` 编码）$\to$ 为数据划拨 $1+1=2$ 个 CBUF Bank（Bank 0\~1，可用范围 `0~511`，本算子实际仅用 `0~31` 共 32 个地址），为权重划拨 $2+1=3$ 个 Bank（Bank 2\~4，从地址 `512` 起始）；
+  - `D_MEAN_FORMAT_0` / `D_CVT_CFG_0` / `D_CONV_STRIDE_0` / `D_ZERO_PADDING_0` / `D_CYA_0`（`0x1426 ~ 0x143a`）：全配为 `0`（不减均值、不做 CVT 缩放、无 Padding、步长 1）。
+- **启动使能**：
+  - `D_OP_ENABLE_0 (0xffff1404)`（Line 223）：写入 `0x1` $\to$ 触发 `reg2dp_op_en` 拉高，正式启动 CDMA 搬运。
 
 ### 2. CSC（卷积序列发生器）配置（Line 83 ~ 124）
 
