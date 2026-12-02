@@ -129,10 +129,33 @@ cong
 - **启动使能**：
   - `D_OP_ENABLE_0 (0xffff1404)`（Line 223）：写入 `0x1` $\to$ 触发 `reg2dp_op_en` 拉高，正式启动 CDMA 搬运。
 
-### 2. CSC（卷积序列发生器）配置（Line 83 ~ 124）
+### 2. CSC（卷积序列发生器）配置（Line 83 ~ 124, 221）
 
-- `D_WEIGHT_SIZE_EXT_0_0 (0xffff180b)`：写入 `0x70007` $\to$ 卷积核尺寸 $8\times 8$；
-- `D_DATAOUT_SIZE_1_0 (0xffff1810)`：写入 `0xf` $\to$ 输出通道数 $16-1=15$。
+> 💡 **与 CDMA 的核心区别**：CSC 同样使用 `u_regfile`（`top.nvdla_top.u_partition_c.u_NV_NVDLA_csc.u_regfile`）与 `GROUP_0`，但 **CSC 只从片上 CBUF 取数**，因此没有 DDR 地址和 Stride 寄存器，取而代之的是卷积核尺寸、输出尺寸、Atomics 等计算调度参数。
+
+- **全局指针与工作模式**：
+  - `S_POINTER_0 (0xffff1801)`：`0x0` $\to$ 选中 **`GROUP_0`（`u_dual_reg_d0`）** 写入参数；
+  - `D_MISC_CFG_0 (0xffff1803)`：`0x11001100` $\to$ Direct 直接卷积模式，输入与计算精度均为 **INT16**。
+- **输入与 CBUF 切片参数（需与 CDMA 严格对齐）**：
+  - `D_DATAIN_FORMAT_0 (0xffff1804)`：`0x0` $\to$ Feature Data（Pitch Linear）；
+  - `D_DATAIN_SIZE_EXT_0_0 (0xffff1805)`：`0x70007` $\to$ 扩展后输入高宽 $H-1=7, W-1=7$（$8\times 8$）；
+  - `D_DATAIN_SIZE_EXT_1_0 (0xffff1806)`：`0x1f` $\to$ 输入通道 $C-1=31$（32 通道）；
+  - `D_BATCH_NUMBER_0 (0xffff1807)`：`0x0` $\to$ Batch = `0 + 1 = 1`；
+  - `D_ENTRY_PER_SLICE_0 (0xffff1809)`：`0x3` $\to$ 每行占用 `3 + 1 = 4` 个 CBUF Entry。
+- **卷积核与权重参数**：
+  - `D_WEIGHT_FORMAT_0 (0xffff180a)`：`0x0` $\to$ 未压缩权重；
+  - `D_WEIGHT_SIZE_EXT_0_0 (0xffff180b)`：`0x70007` $\to$ 卷积核空间尺寸 $K_h-1=7, K_w-1=7$（**$8\times 8$**）；
+  - `D_WEIGHT_SIZE_EXT_1_0 (0xffff180c)`：`0xf001f` $\to$ 高 16 位为核数 $K-1=\text{0xf}$（16 核），低 16 位为通道数 $C-1=\text{0x1f}$（32 通道）；
+  - `D_WEIGHT_BYTES_0 (0xffff180d)`：`0x10000` $\to$ 权重总字节数（64 KB）；
+  - `D_WMB_BYTES_0 (0xffff180e)`：`0x0` $\to$ 无压缩掩码。
+- **输出尺寸与卷积几何参数**：
+  - `D_DATAOUT_SIZE_0_0 (0xffff180f)`：`0x0` $\to$ 输出空间尺寸 $H_{out}-1=0, W_{out}-1=0$（**$1\times 1$**）；
+  - `D_DATAOUT_SIZE_1_0 (0xffff1810)`：`0xf` $\to$ 输出通道数 $C_{out}-1=15$（16 通道）；
+  - `D_ATOMICS_0 (0xffff1811)`：`0x0` $\to$ 输出原子像素总数减 1（$1\times 1 - 1 = 0$，共 1 个输出像素）；
+  - `D_CONV_STRIDE_EXT_0` / `D_DILATION_EXT_0` / `D_ZERO_PADDING_0` / `D_ZERO_PADDING_VALUE_0` / `D_CYA_0`（`0x1813 ~ 0x1819`）：全为 `0`（步长 1、Dilation=1、无 Padding）。
+- **CBUF 分区与启动使能**：
+  - `D_BANK_0 (0xffff1817)`：`0x20001` $\to$ 与 CDMA 对齐（数据 $1+1=2$ 个 Bank，权重 $2+1=3$ 个 Bank）；
+  - `D_OP_ENABLE_0 (0xffff1802)`（Line 221）：写入 `0x1` $\to$ 启动 CSC 序列发生器等待 CBUF 数据就绪并向 CMAC 发射。
 
 ### 3. CMAC 阵列与 CACC 累加器配置（Line 125 ~ 154）
 
