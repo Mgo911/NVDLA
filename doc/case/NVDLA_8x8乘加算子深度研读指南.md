@@ -188,7 +188,14 @@ cong
     - `D_FEATURE_MODE_CFG_0 (0xffff2c2c)` = `0x1` $\to$ 开启 **`FLYING_MODE=ON`**（卷积与激活融合直通，不落 DDR）、`OUTPUT_DST=MEM`、`WINOGRAD=OFF`、`BATCH=1`；
     - `D_DATA_FORMAT_0 (0x2c2f)` = `0x5` $\to$ `INPUT_DATA=INT16, OUTPUT_DATA=INT16`。
   - **三段式计算与 ReLU 激活（BS / BN / EW）**：
-    - `D_DP_BS_CFG_0 (0xffff2c16)` = `0x1a` $\to$ **开启 BS 级并开启 ReLU 激活**（`BS_BYPASS=NO, BS_ALU_BYPASS=YES, BS_MUL_BYPASS=YES, BS_RELU_BYPASS=NO`）；配套 `D_DP_BS_ALU_*` (`0x2c17~2c18`)、`D_DP_BS_MUL_*` (`0x2c19~2c1a`) 配为直通系数 1；
+    > 💡 **SDP 三级串联流水线分工**：数据从 CACC 进入 SDP 后依次流过 **`BS → BN → EW`**：
+    > 1. **`BS`（Bias & Scale 级，`NV_NVDLA_SDP_CORE_x.v`）**：负责 **加偏置（ALU）$	o$ 乘缩放（MUL）$	o$ ReLU 激活**；
+    > 2. **`BN`（Batch Normalization 级）**：负责 **批归一化**；
+    > 3. **`EW`（Element-Wise 级，`NV_NVDLA_SDP_CORE_y.v`）**：负责 **逐元素相加/乘（如残差 Shortcut）或 LUT 查表**。
+    - `D_DP_BS_CFG_0 (0xffff2c16)` = `0x1a` $\to$ **开启 BS 级并开启 ReLU 激活**（`BS_BYPASS=NO, BS_ALU_BYPASS=YES, BS_MUL_BYPASS=YES, BS_RELU_BYPASS=NO`）；
+      - 本用例**没有 Bias 加法与缩放**（`BRDMA` 关闭且 `BS_ALU_BYPASS=YES`、`BS_MUL_BYPASS=YES`），之所以仍开启 BS 级（`BS_BYPASS=NO`），就是为了让数据流进 BS 末尾的 **`X_relu` 单元**；
+      - **ReLU 硬件实现**（`hw/cmod/hls/sdp/sdp_x.cpp` L294-322）：硬件并行展开为 **16 路独立的比较选择器**，1 拍处理完 16 个输出通道；每路用补码符号位（`> 0` 判断）控制 2 选 1 MUX，正数直通、负数或 0 截断归零；
+      - 配套 `D_DP_BS_ALU_*` (`0x2c17~2c18`)、`D_DP_BS_MUL_*` (`0x2c19~2c1a`) 配为直通系数 1；
     - `D_DP_BN_CFG_0 (0x2c1b)` = `0x1`、`D_DP_EW_CFG_0 (0x2c20)` = `0x1` $\to$ BN 与 EW 子级均旁路（Bypass）。
   - **输出定点缩放与启动使能**：
     - `D_CVT_OFFSET_0 (0x2c30)` = `0x0`、`D_CVT_SCALE_0 (0xffff2c31)` = `0x1`、`D_CVT_SHIFT_0 (0x2c32)` = `0x0` $\to$ 缩放系数 1（无偏移移位，执行 INT16 饱和钳位）；
