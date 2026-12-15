@@ -59,6 +59,50 @@ cong
 
 ## 二、 硬件端到端生命周期六步曲（数据流总览）
 
+### 1. 硬件数据流与总线交互架构图
+
+```text
+    ┌────────────────────────────────────────────────────────────────┐
+    ▼                                                                ▼
+┌───────┐     ┌──────────┐                                      ┌────────┐           ┌───────┐
+│       │◄───►│   CDMA   │◄────┐                                │        │           │       │
+│       │     └────┬─────┘     │                                │        │           │       │
+│       │          │           │                                │        │           │       │
+│       │          ▼           │                                │        │           │       │
+│       │     ┌──────────┐     │                                │        │           │       │
+│       │     │   CBUF   │     │                                │        │           │       │
+│       │     └────┬─────┘     │                                │        │           │       │
+│       │          │           │                                │        │           │       │
+│       │          ▼           │                                │        │           │       │
+│       │     ┌──────────┐     │                                │        │           │       │
+│       │◄───►│   CSC    │     └───────(cdma_dat / cdma_wt)─────┤        │           │       │
+│       │     └────┬─────┘                                      │        │           │       │
+│  CSB  │          │                                            │  MCIF  │◄──AXI_R───┤  DDR  │
+│       │          ▼                                            │        │           │       │
+│       │     ┌──────────┐                                      │        ├───AXI_W──►│       │
+│       │◄───►│   CMAC   │                                      │        │           │       │
+│       │     └────┬─────┘                                      │        │           │       │
+│       │          │                                            │        │           │       │
+│       │          ▼                                            │        │           │       │
+│       │     ┌──────────┐                                      │        │           │       │
+│       │◄───►│   CACC   │     ┌───────(WDMA: out)──────────────►│        │           │       │
+│       │     └────┬─────┘     │  ┌────(RDMA: param/bypass)─────┤        │           │       │
+│       │          │           │  │                             └────────┘           │       │
+│       │          ▼           │  │                                                  │       │
+│       │     ┌──────────┐     │  │                                                  │       │
+│       │◄───►│   SDP    ├─────┘  │                                                  │       │
+│       │     │          │◄───────┘                                                  │       │
+└───────┘     └──────────┘                                                           └───────┘
+```
+
+> 📌 **架构图关键细节说明**：
+>
+> - **控制面（左侧 `CSB`）**：`CBUF` 是纯片上 SRAM 缓冲池，不挂接 `CSB`，其 Data/Weight Bank 划分由 `CDMA` 与 `CSC` 协同配置；`CSB` 对 `MCIF` 的连接用于配置各访存通道的仲裁权重（`reg2dp_rd_weight_*`）。
+> - **计算面（中间主干）**：`CMAC` 内部拆分为 **`CMAC_A` 与 `CMAC_B`** 两半并行计算；`CSC -> CDMA` 之间在硬件上还存在 CBUF entry 释放/空满流控同步（本图聚焦主数据流向，省略流控虚线）。
+> - **访存面（右侧 `MCIF <-> DDR`）**：`CDMA` 经 `MCIF` 仅做只读搬运（分特征图 `cdma_dat` 与权重 `cdma_wt` 两路）；`SDP` 支持经 `MCIF` 双向访存（`WDMA` 写回输出特征图；`RDMA` 用于读取 Bias/BN/EW 参数或第二路特征图，本例 `conv_8x8_fc_int16` 中 `SDP_RDMA` 关闭）。
+
+### 2. 端到端六步曲时序流
+
 运行该算子时，NVDLA 内部硬件经历了以下 6 个严格的时序阶段：
 
 ```text
@@ -90,11 +134,24 @@ cong
   [阶段 6: 结果校验] dump_mem 读出 0x80400000 处的 32 字节数据，与 output_feature_map.dat 逐字节比对
 ```
 
+> 💡 **阶段 2 与阶段 3 的硬件配合细节（配置挂起与逆流使能机制）**：
+>
+> 1. **先全量下发参数，使能前不会执行**：在 `CDMA` 真正开始读数据前，CSB 必须先把 `CDMA`、`CSC`、`CMAC`、`CACC`、`SDP` 的参数全部写入各自的寄存器组（如 `d0`）。此时若 `dp2reg_consumer=0`，`d0` 参数线虽已通过 2 选 1 MUX 挂在模块输入端口外，但只要 `D_OP_ENABLE_0=0`（门控时钟 `slcg_op_en` 关闭），各模块状态机就不会采样或执行这些参数；若是双缓冲乒乓流水，写入备用组 `d1` 的参数更是要等上一层 `dp2reg_done=1` 翻转 `dp2reg_consumer` 后才会切到端口上。
+> 2. **逆数据流依次使能（下游先就绪，上游后放水）**：阶段 3 写入 `D_OP_ENABLE_0=1` 时必须**从下游往上游逆向开启**——先开 `SDP` $\to$ `CACC` $\to$ `CMAC_A/B` $\to$ `CSC` $\to$ 最后开启最上游的 `CDMA`（见 `input.txn` L211~L224）。这样可确保下游接收与写回通路全部进入就绪状态后，`CDMA` 才向 DDR 发出读请求并往 `CBUF` 灌入数据。
+> 3. **`OP_ENABLE` 是电平保持信号（非单拍脉冲）**：软件写 `1` 后，内部触发器（如 `NV_NVDLA_CDMA_regfile.v` 中的 `reg2dp_d0_op_en` / `reg2dp_op_en`）会在整个任务期间持续保持高电平 `1`，用于维持模块门控时钟 `slcg_op_en` 开启并硬件锁死当前寄存器组禁止改写；直到任务全部完成、数据通路回传 `dp2reg_done=1` 时，硬件才自动将其清零归位。
+> 4. **MCIF 访存汇聚与仲裁权重**：阶段 4 中 `CDMA`（只读）与 `SDP`（读参数/写结果）并不各自直连 `DDR`，而是先汇聚到 **MCIF（Memory Controller Interface，统一访存总线桥）**。MCIF 对内收集 `cdma_dat`、`cdma_wt`、`sdp` 等多路 DMA 请求并做加权仲裁，对外转成 **1 组标准 AXI 主接口**访问 `DDR`（`AXI_W` 写向 DDR，`AXI_R` 从 DDR 读回并按 `rid` 路由回原引擎）。CSB 还可向 MCIF 下发**仲裁权重**（`reg2dp_rd_weight_*`），用于调节多引擎并发抢占 DDR 时的带宽配额。
+
 ---
 
 ## 三、 CSB 寄存器配置全流程解密（input.txn 导读）
 
 打开 `hw/verif/traces/traceplayer/conv_8x8_fc_int16/input.txn`，你可以清晰地观察到驱动这颗芯片的每一个寄存器动作：
+
+> 💡 **补充说明：什么是“仲裁权重（Arbitration Weight）”？**
+> 在阅读下面的 `S_ARBITER_0` 及 `MCIF` 配置时，注意区分**总线仲裁权重**与**神经网络模型权重（`input_weight.dat`）**：
+>
+> - **MCIF 全局访存仲裁（`NV_NVDLA_mcif.v`）**：因为 NVDLA 对外只有 1 组 AXI 通道连向 DDR，内部却有 `cdma_dat`、`cdma_wt`、`sdp`、`pdp`、`cdp` 等十余路引擎并发抢总线。CSB 配置的 `reg2dp_rd_weight_*` 就是各引擎在 MCIF 里的**带宽配额权重**（类似加权轮询，权重越高，多路同时请求 DDR 时分到的发射机会越多，避免主计算流饿死）。
+> - **CDMA 内部仲裁（`S_ARBITER_0`）**：同理，`CDMA` 内部也要协调读特征图、读权重（`ARB_WEIGHT`）与读 WMB（`ARB_WMB`）请求谁先发往 MCIF，其本质也是总线调度配额而非模型参数。
 
 ### 1. CDMA（张量 DMA）参数配置（Line 5 ~ 82, 223）
 
@@ -162,13 +219,13 @@ cong
 - **CMAC-A（`0x1cxx`）与 CMAC-B（`0x20xx`）配置**：
   CMAC 不管内存地址、图像宽高和 Stride（全部由 CSC 调度并随数据流发来 `stripe_st/end` 控制脉冲），因此每个阵列仅需配置 3 个寄存器：
 
-  | 寄存器名 | `CMAC_A` 地址 | `CMAC_B` 地址 | 写入值 | 作用说明 |
-  |:---|:---:|:---:|:---:|:---|
-  | `S_POINTER_0` | `0xffff1c01` | `0xffff2001` | `0x0` | `producer = 0`，选中各自内部的 **`GROUP_0`** 寄存器组 |
-  | `D_MISC_CFG_0` | `0xffff1c03` | `0xffff2003` | `0x1000` | bit `[13:12]=2'b01`（**INT16** 精度），bit `[0]=0`（**Direct** 直接卷积） |
-  | `D_OP_ENABLE_0` | `0xffff1c02` | `0xffff2002` | `0x1` | Line 217/219 写入，唤醒并启动 CMAC-A / CMAC-B 阵列 |
-
+  | 寄存器名          | `CMAC_A` 地址 | `CMAC_B` 地址 |   写入值   | 作用说明                                                                                  |
+  | :---------------- | :-------------: | :-------------: | :--------: | :---------------------------------------------------------------------------------------- |
+  | `S_POINTER_0`   | `0xffff1c01` | `0xffff2001` |  `0x0`  | `producer = 0`，选中各自内部的 **`GROUP_0`** 寄存器组                           |
+  | `D_MISC_CFG_0`  | `0xffff1c03` | `0xffff2003` | `0x1000` | bit `[13:12]=2'b01`（**INT16** 精度），bit `[0]=0`（**Direct** 直接卷积） |
+  | `D_OP_ENABLE_0` | `0xffff1c02` | `0xffff2002` |  `0x1`  | Line 217/219 写入，唤醒并启动 CMAC-A / CMAC-B 阵列                                        |
 - **CACC（`0x24xx`）配置**：
+
   - `D_DATAOUT_ADDR_0 (0xffff2406)`：写入 DDR 目标地址 `0x80400000`（注：**并非写回 CBUF**；CACC 本身不直连 DDR，内部仅取该地址的 `bit[5]` 判断 32B/64B 奇偶对齐，以重排送往 SDP 的数据顺序，见 `NV_NVDLA_CACC_delivery_ctrl.v` L2534）；
   - `D_DATAOUT_SIZE_0_0 (0xffff2404)`：输出空间尺寸为 $1\times 1$；`D_DATAOUT_SIZE_1_0 (0xffff2405)`：`0xf`（16 通道）。
 
@@ -180,24 +237,31 @@ cong
 - **`SDP` 主引擎（`0x2cxx`）**：
   - **指针与 LUT**：`S_POINTER_0 (0xffff2c01)` = `0x0`（选中 `GROUP_0`）；`S_LUT_* (0x2c02 ~ 2c04)` = `0x0`（未用 LUT 查表）；
   - **输出尺寸与 DDR 回写**：
+
     - `D_DATA_CUBE_WIDTH_0 / HEIGHT_0 (0x2c0f / 2c10)` = `0x0` / `0x0`（$1\times 1$）；`D_DATA_CUBE_CHANNEL_0 (0x2c11)` = `0xf`（16 通道）；
     - `D_DST_BASE_ADDR_LOW_0 / HIGH_0 (0xffff2c12 / 2c13)` = `0x80400000` / `0x0` $\to$ 最终结果写回 DDR 的物理基地址（4MB 处）；
     - `D_DST_LINE_STRIDE_0 / SURFACE_STRIDE_0 (0x2c14 / 2c15)` = `0x20` / `0x20` $\to$ 行/面跨步 32 字节（$16\times 2\text{B}$）；
     - `D_DST_DMA_CFG_0 (0x2c2d)` = `0x1`（写回外部 `MC`），`D_DST_BATCH_STRIDE_0 (0x2c2e)` = `0x0`。
   - **工作模式与精度**：
+
     - `D_FEATURE_MODE_CFG_0 (0xffff2c2c)` = `0x1` $\to$ 开启 **`FLYING_MODE=ON`**（卷积与激活融合直通，不落 DDR）、`OUTPUT_DST=MEM`、`WINOGRAD=OFF`、`BATCH=1`；
     - `D_DATA_FORMAT_0 (0x2c2f)` = `0x5` $\to$ `INPUT_DATA=INT16, OUTPUT_DATA=INT16`。
   - **三段式计算与 ReLU 激活（BS / BN / EW）**：
+
     > 💡 **SDP 三级串联流水线分工**：数据从 CACC 进入 SDP 后依次流过 **`BS → BN → EW`**：
+    >
     > 1. **`BS`（Bias & Scale 级，`NV_NVDLA_SDP_CORE_x.v`）**：负责 **加偏置（ALU）$	o$ 乘缩放（MUL）$	o$ ReLU 激活**；
     > 2. **`BN`（Batch Normalization 级）**：负责 **批归一化**；
     > 3. **`EW`（Element-Wise 级，`NV_NVDLA_SDP_CORE_y.v`）**：负责 **逐元素相加/乘（如残差 Shortcut）或 LUT 查表**。
+    >
+
     - `D_DP_BS_CFG_0 (0xffff2c16)` = `0x1a` $\to$ **开启 BS 级并开启 ReLU 激活**（`BS_BYPASS=NO, BS_ALU_BYPASS=YES, BS_MUL_BYPASS=YES, BS_RELU_BYPASS=NO`）；
       - 本用例**没有 Bias 加法与缩放**（`BRDMA` 关闭且 `BS_ALU_BYPASS=YES`、`BS_MUL_BYPASS=YES`），之所以仍开启 BS 级（`BS_BYPASS=NO`），就是为了让数据流进 BS 末尾的 **`X_relu` 单元**；
       - **ReLU 硬件实现**（`hw/cmod/hls/sdp/sdp_x.cpp` L294-322）：硬件并行展开为 **16 路独立的比较选择器**，1 拍处理完 16 个输出通道；每路用补码符号位（`> 0` 判断）控制 2 选 1 MUX，正数直通、负数或 0 截断归零；
       - 配套 `D_DP_BS_ALU_*` (`0x2c17~2c18`)、`D_DP_BS_MUL_*` (`0x2c19~2c1a`) 配为直通系数 1；
     - `D_DP_BN_CFG_0 (0x2c1b)` = `0x1`、`D_DP_EW_CFG_0 (0x2c20)` = `0x1` $\to$ BN 与 EW 子级均旁路（Bypass）。
   - **输出定点缩放与启动使能**：
+
     - `D_CVT_OFFSET_0 (0x2c30)` = `0x0`、`D_CVT_SCALE_0 (0xffff2c31)` = `0x1`、`D_CVT_SHIFT_0 (0x2c32)` = `0x0` $\to$ 缩放系数 1（无偏移移位，执行 INT16 饱和钳位）；
     - `D_OP_ENABLE_0 (0xffff2c0e)`（Line 211）= `0x1` $\to$ 启动 SDP 等待 CACC 飞流数据。
 
@@ -236,8 +300,8 @@ dump_mem 0x80400000 0x20 ...   # 比对 32 字节 Golden 结果
 | `top.nvdla_top.u_partition_c.u_NV_NVDLA_cdma` | **`cdma_dat2mcif_rd_req_valid`**`cdma_dat2mcif_rd_req_readycdma_dat2mcif_rd_req_pd[78:0]`                                                                                                                                             | **特征图读请求握手与命令**：CDMA 向外部 DDR (MCIF) 发起特征图读请求（`_pd[63:0]` 为 64 位物理起始地址，`_pd[78:64]` 为 15 位突发长度 `size`，单位为 32 字节原子块） |
 | `top.nvdla_top.u_partition_c.u_NV_NVDLA_cdma` | **`cdma_wt2mcif_rd_req_valid`**`cdma_wt2mcif_rd_req_readycdma_wt2mcif_rd_req_pd[78:0]`                                                                                                                                                | **权重读请求握手与命令**：CDMA 向外部 DDR (MCIF) 发起权重读请求（`_pd[63:0]` 为 64 位物理起始地址，`_pd[78:64]` 为 15 位突发长度 `size`，单位为 32 字节原子块）     |
 | `top.nvdla_top.u_partition_c.u_NV_NVDLA_cdma` | **特征图返回**：**`mcif2cdma_dat_rd_rsp_valid`**`mcif2cdma_dat_rd_rsp_readymcif2cdma_dat_rd_rsp_pd[513:0]`**权重返回**：**`mcif2cdma_wt_rd_rsp_valid`**`mcif2cdma_wt_rd_rsp_readymcif2cdma_wt_rd_rsp_pd[513:0]` | **DDR 数据返回握手与数据**：外部内存将特征图和权重返回给 CDMA 的 valid/ready 握手与数据信号（`_pd[511:0]` 为 512-bit 数据总线，`_pd[513:512]` 为字节掩码 mask）       |
-| `top.nvdla_top.u_partition_c.u_NV_NVDLA_cbuf` | **`cdma2buf_dat_wr_en`**`cdma2buf_dat_wr_addr[11:0]cdma2buf_dat_wr_hsel[1:0]``cdma2buf_dat_wr_data[1023:0]`                                                                                                                         | **特征图写 CBUF 缓冲**：CDMA 将读取的特征图按 1024-bit 位宽写入片上 SRAM（单拍写入 64 个 INT16 数，详见下方 2.1 节微架构精析）                                            |
-| `top.nvdla_top.u_partition_c.u_NV_NVDLA_cbuf` | **`cdma2buf_wt_wr_en`**`cdma2buf_wt_wr_addr[11:0]cdma2buf_wt_wr_hsel``cdma2buf_wt_wr_data[511:0]`                                                                                                                                   | **权重写 CBUF 缓冲**：CDMA 将读取的权重按 512-bit 位宽写入片上 SRAM                                                                                                       |
+| `top.nvdla_top.u_partition_c.u_NV_NVDLA_cbuf` | **`cdma2buf_dat_wr_en`**`cdma2buf_dat_wr_addr[11:0]cdma2buf_dat_wr_hsel[1:0]``cdma2buf_dat_wr_data[1023:0]`                                                                                                                           | **特征图写 CBUF 缓冲**：CDMA 将读取的特征图按 1024-bit 位宽写入片上 SRAM（单拍写入 64 个 INT16 数，详见下方 2.1 节微架构精析）                                            |
+| `top.nvdla_top.u_partition_c.u_NV_NVDLA_cbuf` | **`cdma2buf_wt_wr_en`**`cdma2buf_wt_wr_addr[11:0]cdma2buf_wt_wr_hsel``cdma2buf_wt_wr_data[511:0]`                                                                                                                                     | **权重写 CBUF 缓冲**：CDMA 将读取的权重按 512-bit 位宽写入片上 SRAM                                                                                                       |
 
 ### 2.1 特征图微架构精析：从 DDR 读入到 1024-bit 写入 CBUF 详细流程
 
@@ -373,7 +437,7 @@ dump_mem 0x80400000 0x20 ...   # 比对 32 字节 Golden 结果
 
 | 信号路径                                         | 精确 RTL 信号名称                                          | 观察目的                                                                                                     |
 | :----------------------------------------------- | :--------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------- |
-| `top.nvdla_top.u_partition_ma.u_NV_NVDLA_cmac` | `sc2mac_dat_pvldsc2mac_wt_pvld``sc2mac_wt_sel[7:0]`    | **输入握手与选通**：CSC 向 CMAC 送入特征图广播数据与权重点名加载使能（`wt_sel` 为 One-Hot 选通核号） |
+| `top.nvdla_top.u_partition_ma.u_NV_NVDLA_cmac` | `sc2mac_dat_pvldsc2mac_wt_pvld``sc2mac_wt_sel[7:0]`      | **输入握手与选通**：CSC 向 CMAC 送入特征图广播数据与权重点名加载使能（`wt_sel` 为 One-Hot 选通核号） |
 | `top.nvdla_top.u_partition_ma.u_NV_NVDLA_cmac` | **`mac2accu_pvld`**                                | **乘法完成指示**：CMAC 算完当前时钟节拍，向后级 CACC 输出有效脉冲                                      |
 | `top.nvdla_top.u_partition_ma.u_NV_NVDLA_cmac` | **`mac2accu_data0 ~ data7`**(每个总线 `[175:0]`) | **乘法乘积输出**：CMAC 计算出的多组乘积结果，送往 CACC 加法树                                          |
 
@@ -481,25 +545,24 @@ dump_mem 0x80400000 0x20 ...   # 比对 32 字节 Golden 结果
 ```
 
 - **行内乘法与加法树关键观测信号**（位于 `top.nvdla_top.u_partition_ma/mb.u_NV_NVDLA_cmac.u_core.u_mac_0 ~ 7`）：
+
   - `res_a[31:0]` / `res_b[31:0]`：64 个 `u_mul` 各自吐出的 Carry-Save Sum/Carry 对（共 128 个临时向量）；
   - `pp_pvld_d1[16:0]`、`pp_pvld_d2[4:0]`、`pp_pvld_d3[1:0]`：5 级 CSA 加法树的流水有效脉冲（拆成多 bit 是 ASIC 综合**寄存器复制打散扇出**技巧，最高位留 1 bit 向下传递；且 `d2` 到 `d3` 为**纯组合直连**，同拍拉高，第 3 拍触发器打在出口 `mac_out_pvld` 上）；
   - `pp_out_l4n0_0_d3` / `pp_out_l4n0_1_d3`：Level 4 压缩后剩余的最后 1 对 Sum/Carry；
   - `sop_0[37:0]` / `mac_out_data[175:0]`：末端相加合并后的单核 32 通道累加和。
-
 - **两个 Core 输出的精确 `valid` 与 `data` 信号清单**（在 `NV_NVDLA_cmac.v` 出口及 `NV_nvdla.v` 顶层互联）：
 
-  | Core 归属 | 对应卷积核 | Valid 与掩码信号 | Data 输出信号（8 组 × 176-bit，INT16 取 `[37:0]`） | Verdi 层级路径 |
-  |:---|:---:|:---|:---|:---|
-  | **CMAC-A** | $K_0 \sim K_7$ | `mac2accu_pvld`<br>`mac2accu_mask[7:0]` | `mac2accu_data0[175:0]` ~ `mac2accu_data7[175:0]` | `top.nvdla_top.u_partition_ma.u_NV_NVDLA_cmac` |
-  | **CMAC-B** | $K_8 \sim K_{15}$ | `mac2accu_pvld`<br>`mac2accu_mask[7:0]` | `mac2accu_data0[175:0]` ~ `mac2accu_data7[175:0]` | `top.nvdla_top.u_partition_mb.u_NV_NVDLA_cmac` |
-  | **CACC 入口汇合** | $K_0 \sim K_{15}$ | `mac_a2accu_pvld` / `mac_b2accu_pvld`<br>`mac_a2accu_mask[7:0]` / `mac_b2accu_mask[7:0]` | `mac_a2accu_data0 ~ 7`（A 侧）<br>`mac_b2accu_data0 ~ 7`（B 侧） | `top.nvdla_top.u_partition_a.u_NV_NVDLA_cacc` |
-
+  | Core 归属               |     对应卷积核     | Valid 与掩码信号                                                                         | Data 输出信号（8 组 × 176-bit，INT16 取 `[37:0]`）            | Verdi 层级路径                                   |
+  | :---------------------- | :-----------------: | :--------------------------------------------------------------------------------------- | :--------------------------------------------------------------- | :----------------------------------------------- |
+  | **CMAC-A**        |  $K_0 \sim K_7$  | `mac2accu_pvldmac2accu_mask[7:0]`                                                      | `mac2accu_data0[175:0]` ~ `mac2accu_data7[175:0]`            | `top.nvdla_top.u_partition_ma.u_NV_NVDLA_cmac` |
+  | **CMAC-B**        | $K_8 \sim K_{15}$ | `mac2accu_pvldmac2accu_mask[7:0]`                                                      | `mac2accu_data0[175:0]` ~ `mac2accu_data7[175:0]`            | `top.nvdla_top.u_partition_mb.u_NV_NVDLA_cmac` |
+  | **CACC 入口汇合** | $K_0 \sim K_{15}$ | `mac_a2accu_pvld` / `mac_b2accu_pvldmac_a2accu_mask[7:0]` / `mac_b2accu_mask[7:0]` | `mac_a2accu_data0 ~ 7`（A 侧）`mac_b2accu_data0 ~ 7`（B 侧） | `top.nvdla_top.u_partition_a.u_NV_NVDLA_cacc`  |
 - **176-bit 总线位分布（无 Sum/Carry 之分，已合并为单核通道和）**：
   在 `NV_NVDLA_CMAC_CORE_mac.v`（L10360-10430）末端已通过 `sop_0 = pp_out_l4n0_0_d3 + pp_out_l4n0_1_d3 + pp_sign_patch_0` 完成 Sum 与 Carry 的合并。176-bit 由 4 个 44-bit 槽位组成，在 INT16 普通卷积下：
+
   - **`[37:0]`（38-bit）**：**真正有效的乘加和 `sop_0[37:0]`**（当前坐标点 32 个输入通道累加后的唯一结果）；
   - **`[43:38]`（6-bit）**：`sop_exp` 固定补 `6'b0`（仅 FP16 存放指数）；
   - **`[175:44]`（高 132-bit）**：`sop_1 ~ sop_3` 全部置 **`0`**（专留给 Winograd 模式输出 4 路并行结果）。
-
 - **波形关键细节：为什么 `mac_a2accu_pvld` 会比 `data0~7` 提前 2 拍拉高？**
   在 `NV_NVDLA_CMAC_core.v`（L1115）中，`out_pvld` 直接取自打了 2 拍的 `in_dat_pvld_d2`，比经过乘法与加法树 3 级流水的 `out_data0~7` **故意提前了 2 拍**。这是因为后级 CACC 的 `abuf`（SRAM）读取本身需要 **2 拍延迟**——`mac_a2accu_pvld` 提前 2 拍到达 CACC 后，触发 `abuf_rd_en` 提前去读历史部分和；2 拍后 `abuf` 读出数据刚好与算完抵达的 `mac_a2accu_data0~7` 在加法器入口**零气泡完美汇合**。
 
@@ -514,12 +577,12 @@ dump_mem 0x80400000 0x20 ...   # 比对 32 字节 Golden 结果
 
 > 💡 位于 **`u_partition_a.u_NV_NVDLA_cacc`** 中，负责把来自 CMAC-A 和 CMAC-B 的乘积进行求和。
 
-| 信号路径                                        | 精确 RTL 信号名称                                                    | 观察目的                                                                 |
-| :---------------------------------------------- | :------------------------------------------------------------------- | :----------------------------------------------------------------------- |
+| 信号路径                                        | 精确 RTL 信号名称                                              | 观察目的                                                                 |
+| :---------------------------------------------- | :------------------------------------------------------------- | :----------------------------------------------------------------------- |
 | `top.nvdla_top.u_partition_a.u_NV_NVDLA_cacc` | **`mac_a2accu_pvld`****`mac_b2accu_pvld`**           | 接收来自 CMAC-A 和 CMAC-B 乘法阵列的输入有效信号                         |
 | `top.nvdla_top.u_partition_a.u_NV_NVDLA_cacc` | **`mac_a2accu_data0 ~ 7`****`mac_b2accu_data0 ~ 7`** | CACC 接收到的待累加原始乘积数据                                          |
-| `top.nvdla_top.u_partition_a.u_NV_NVDLA_cacc` | **`accu_ctrl_valid`**                                        | 加法树运算使能有效信号                                                   |
-| `top.nvdla_top.u_partition_a.u_NV_NVDLA_cacc` | `abuf_wr_en[7:0]abuf_wr_data_0 ~ 7`                                | **部分和累加锁存**：加法树规约求和后的中间结果写入 Assembly Buffer |
+| `top.nvdla_top.u_partition_a.u_NV_NVDLA_cacc` | **`accu_ctrl_valid`**                                  | 加法树运算使能有效信号                                                   |
+| `top.nvdla_top.u_partition_a.u_NV_NVDLA_cacc` | `abuf_wr_en[7:0]abuf_wr_data_0 ~ 7`                          | **部分和累加锁存**：加法树规约求和后的中间结果写入 Assembly Buffer |
 
 ---
 
@@ -544,21 +607,81 @@ dump_mem 0x80400000 0x20 ...   # 比对 32 字节 Golden 结果
   └── 理解 CACC 算完后的高位数据如何通过截断、定点饱和缩放，恢复为标准 INT16 并写回内存。
 ```
 
+> 💡 **第 1~4 站源码精读核心机制串讲**：
+>
+> 1. **CDMA 跨步搬运**：DDR 是线性一维地址，特征图按每 16 通道一个 Surface 存放。`CDMA` 通过 `LINE_STRIDE`（换行）与 `SURF_STRIDE`（换通道面）跳着生成读地址，再把 DDR 返回的 512-bit 数据两拍拼成 1024-bit 写入 `CBUF`。
+> 2. **CSC 时空调度（`NV_NVDLA_CSC_sg u_sg`）**：`CMAC` 阵列没有空间坐标概念，因此由 `u_sg` 把 $8\times 8$ 空间坐标展开成 64 拍时钟序列，每拍同步发出 `sg2dl_pvld/pd`（取特征图）与 `sg2wl_pvld/pd`（取权重），确保同一 $(x, y)$ 位置的 32 通道特征图与 16 核权重在同一个时钟周期严丝合缝地送进 `CMAC_A/B`。
+> 3. **CMAC 无反压纯流水线 + CACC 跨级 Credit 流控**：
+>    - 从 `NV_NVDLA_cmac.v` 端口可见，`CSC -> CMAC -> CACC` 全程只有 `pvld` 没有 `ready` 反压——`CMAC` 内部无缓存、不暂停，只管来一拍算一拍、固定拍数后直接吐给 `CACC`。
+>    - 真正有缓冲上限的是 `CACC`（内部用 `abuf` 累加部分和、用后端输出缓存 `dbuf` 暂存算完待送往 `SDP` 的结果）。因此由 `CACC` 跨级向总闸门 `CSC` 归还信用额度（`accu2sc_credit_vld / accu2sc_credit_size`）：`CSC` 内部维护着剩余额度计数器，手里有 credit 才放行序列，确保数据穿过无反压的 `CMAC` 后 `CACC` 一定接得住；若下游 `SDP` 写回堵住，会反压 `CACC -> SDP` 出口，进而减缓 credit 归还，从源头稳住整条计算流水线。
+>    - **Credit 粒度与本案例的一拍归还波形**：`NV_NVDLA_CACC_delivery_ctrl.v` 中 `accu2sc_credit_size` 固定为 `3'h1`（表示这次释放了 1 个 `dbuf` 的 512-bit 槽位，即 1 个输出像素的 16 个 32-bit 累加通道），且 `accu2sc_credit_vld <= cacc2sdp_valid & cacc2sdp_ready`。在 `conv_8x8_fc_int16` 用例中，输出只有 $1\times 1$ 共 1 个像素（16 个输出通道在 `abuf` 累加 64 次后打包成 1 个 512-bit 包发给 `SDP`），`CSC` 靠初始额度即可一口气发完全部 64 拍，调度上无需等反馈续发；但在硬件波形上，只要 `CACC -> SDP` 完成这唯一 1 次握手，下一拍 `accu2sc_credit_vld` 仍会例行拉高 1 拍把额度还满，供后续层使用。
+> 4. **CMAC 底层乘法算法：多精度 Radix-4 Booth + CSA 融合压缩（`NV_NVDLA_CMAC_CORE_MAC_mul.v`）**：
+>    - **部分积减半原理（以 4-bit 补码 $B = -3$ 为例）**：
+>      1. **先把 `-3` 的补码按位权展开**：4-bit `-3` 的原码是 `1011`，补码是 **`1101`**（$b_3=1, b_2=1, b_1=0, b_0=1$）。按补码定义展开为：
+>         $$B = -8\,b_3 + 4\,b_2 + 2\,b_1 + 1\,b_0 = -8\times 1 + 4\times 1 + 2\times 0 + 1\times 1 = -3$$
+>      2. **把展开式拆成 2 组（每组 3-bit）**：利用 $2\,b_1 = 4\,b_1 - 2\,b_1$，并在最右补一个虚拟 $b_{-1}=0$，上述展开式可严格改写为 2 组相加：
+>         $$B = \underbrace{(-2\,b_3 + b_2 + b_1)}_{\text{第 1 组}} \cdot 4^1 + \underbrace{(-2\,b_1 + b_0 + b_{-1})}_{\text{第 0 组}} \cdot 4^0$$
+>         两边同时乘以 $A$（利用乘法分配律），$A \times B$ 就变形为 $A$ 分别乘以第 1 组和第 0 组：
+>         $$A \times B = \underbrace{\big[A \times (-2\,b_3 + b_2 + b_1)\big]}_{\text{只可能是 } 0,\,\pm A,\,\pm 2A} \cdot 4^1 \;+\; \underbrace{\big[A \times (-2\,b_1 + b_0 + b_{-1})\big]}_{\text{只可能是 } 0,\,\pm A,\,\pm 2A} \cdot 4^0$$
+>         - **第 1 组**（取 `{b3, b2, b1} = 110`，权重 $4^1=4$）：$-2(1) + 1 + 0 = \mathbf{-1}$；
+>         - **第 0 组**（取 `{b1, b0, b_{-1}} = 010`，权重 $4^0=1$）：$-2(0) + 1 + 0 = \mathbf{+1}$；
+>         - 两组代回：$(-1)\times 4 + (+1)\times 1 = \mathbf{-3}$，于是 $A\times (-3) = (-1A \ll 2) + (+1A)$。
+>    - **`case` 查表生成部分积（`NV_NVDLA_CMAC_CORE_MAC_booth`）**：把上面切出来的 `{b3, b2, b1}`、`{b1, b0, b_{-1}}` 直接送进组合逻辑 `case` 查表，即可映射为 $\{-2, -1, 0, +1, +2\} \times A$：
+>      - 承接 `-3` 例子：第 1 组 `{b3, b2, b1} = 110` 命中 `-A`（按位取反 `~A` 并置 `out_inv=1` 留待后级补 `+1`，同时接线上固定左移 2 位对齐）；第 0 组 `{b1, b0, b_{-1}} = 010` 命中 `+A`；
+>      - 完整 8 种 `code` 规则：`000/111 -> 0`、`001/010 -> +A`、`011 -> +2A`（左移 1 位）、`101/110 -> -A`（`~A` + `out_inv=1`）、`100 -> -2A`（左移 1 位取反 + `out_inv=1`）。
+>    - **通用抽象**：推广到任意偶数位宽 $N$-bit，乘数 $B$ 固定分成 **$N/2$ 组，每组永远只取 3-bit**（例如 4-bit $\to 2$ 组、8-bit $\to 4$ 组、16-bit $\to 8$ 组，每组都是 3-bit）。任意补码 $B$ 都可写成 $B = \sum_{i=0}^{N/2-1} (-2\,b_{2i+1} + b_{2i} + b_{2i-1})\cdot 4^i$，每组系数永远只落在 $\{-2,-1,0,+1,+2\}$ 中；因此 16×16 乘法只需 **8 组**部分积（8×8 只需 **4 组**），数量直接砍半，且天然统一正负数补码乘法。
+>    - **多精度切换与 CSA 树压缩**：每个乘法单元内含 `u_booth_0 ~ u_booth_7` 共 8 个 Booth 模块，通过 `is_8bit` 切换工作模式——`is_8bit=1` 时拆成两半并行算 **2 路 8×8**，`is_8bit=0` 时协同算 **1 路 16×16**；生成的所有部分积与 `out_inv` 补偿位直接送入 **CSA（进位保留加法器）压缩树**，一路“只压缩、不走长进位链”，直到末级才做一次快速进位加法输出。
+>    - **符号位取反消除扩展（`{~src_data[15], src_data}`）**：为避免把每个 17-bit 部分积的符号位 $s$ 一路复制到高位，硬件利用 $-s\cdot 2^k = \overline{s}\cdot 2^k - 2^k$，只在各部分积最高位放 1 bit 取反符号位 `~s`（连 `0 * src_data` 也输出 `17'h10000`），高位全补 0，留下的固定常数偏置（INT16 为 `32'h55550000`，INT8 为 `32'h55005500`，亦即门控信号 `res_a_gate` 的默认值）待上级树尾一次性减除。以 4-bit $(-3)\times 5 = -15$ 为例（固定偏置 $2^4+2^6=80$）：$P_0'$ 取 `0_1101`（13）、$P_1'$ 左移 2 位取 `0011_0100`（52），树和 $13+52-80 = -15$；若为 $0\times 5$ 则 $16+64-80=0$。
+> 5. **CMAC 扩展：FP16 浮点乘加的数学推理与硬件映射（`NV_NVDLA_CMAC_CORE_active.v` & `MAC_exp.v` & `MAC_mul.v`）**：
+>    - **1) FP16 的整数尾数表达（补回隐含 `1`）**：以规格化数（$E_{x,i} \neq 0,\, E_{w,i} \neq 0$）为例，10-bit 尾数 $M$ 存的是小数点后的 10 位二进制小数，因此把 $M$ 当无符号整数读出时需乘以 $2^{-10}$（如 `1.5` 的尾数 $M=512$，$1 + 512\times 2^{-10} = 1.5$）：
+>      $$x_i = (-1)^{S_{x,i}} \cdot \left(1 + M_{x,i} \cdot 2^{-10}\right) \cdot 2^{E_{x,i} - 15}, \qquad w_i = (-1)^{S_{w,i}} \cdot \left(1 + M_{w,i} \cdot 2^{-10}\right) \cdot 2^{E_{w,i} - 15}$$
+>      将括号内乘以 $2^{10}$ 化为整数尾数 $\tilde{M} = 2^{10} + M$（补回隐含 `1`，对应 `NV_NVDLA_CMAC_CORE_active.v` L29213~29215），同时外部乘以 $2^{-10}$ 保持数值不变，并合入指数项（$2^{-10}\cdot 2^{E-15} = 2^{E-25}$）：
+>      $$x_i = (-1)^{S_{x,i}} \cdot \underbrace{\left[\left(1 + M_{x,i} \cdot 2^{-10}\right) \cdot 2^{10}\right]}_{\tilde{M}_{x,i} = 2^{10} + M_{x,i}} \cdot \left(2^{-10} \cdot 2^{E_{x,i} - 15}\right) = (-1)^{S_{x,i}} \cdot \tilde{M}_{x,i} \cdot 2^{E_{x,i} - 25}$$
+>      同理 $w_i = (-1)^{S_{w,i}} \cdot \tilde{M}_{w,i} \cdot 2^{E_{w,i} - 25}$。
+>    - **2) 指数拆分（高 3 位粗指数 + 低 2 位左移进尾数）**：将 5-bit 指数拆为 $E = 4 E^{\text{hi}} + E^{\text{lo}}$（$E^{\text{hi}}=E[4:2]$，$E^{\text{lo}}=E[1:0]\in\{0,1,2,3\}$），并把低 2 位在乘前左移进尾数（$\widehat{M} = \tilde{M} \cdot 2^{E^{\text{lo}}}$，`mts_sft[14:0]`）：
+>      $$x_i = (-1)^{S_{x,i}} \cdot \widehat{M}_{x,i} \cdot 2^{4 E_{x,i}^{\text{hi}} - 25}, \qquad w_i = (-1)^{S_{w,i}} \cdot \widehat{M}_{w,i} \cdot 2^{4 E_{w,i}^{\text{hi}} - 25}$$
+>    - **3) 单路乘法（第 15 位清零 + Booth 编码异或变号）**：入口先用原 `bit[15]` 异或算出乘积符号 $S_i = S_{x,i} \oplus S_{w,i}$（`fp16_sign`），再把送入 Booth 的 `bit[15]` 清零确保按无符号正整数乘。当 $S_i=1$ 时，将 3-bit Booth 编码 `^ 3'b111` 即可使每项系数 $d_k \to -d_k$，直接输出负补码尾数乘积 $P_i = (-1)^{S_i} \cdot (\widehat{M}_{x,i} \cdot \widehat{M}_{w,i})$：
+>      $$x_i \cdot w_i = P_i \cdot 2^{4 E_{\text{sum},i}^{\text{hi}} - 50}, \qquad E_{\text{sum},i}^{\text{hi}} = E_{x,i}^{\text{hi}} + E_{w,i}^{\text{hi}}$$
+>    - **4) 64 路对阶右移与 CSA 大树求和**：`u_exp` 找出最大粗指数 $E_{\max}^{\text{hi}} = \max_{0\le i\le 63} E_{\text{sum},i}^{\text{hi}}$，并算出每路与最大值的差值 $\Delta E_i = E_{\max}^{\text{hi}} - E_{\text{sum},i}^{\text{hi}} \ge 0$（即源码里的 `exp_sft`）。移项可得：
+>      $$E_{\text{sum},i}^{\text{hi}} = E_{\max}^{\text{hi}} - \Delta E_i \quad \Longrightarrow \quad 2^{4 E_{\text{sum},i}^{\text{hi}} - 50} = 2^{-4\Delta E_i} \cdot 2^{4 E_{\max}^{\text{hi}} - 50}$$
+>      代回 64 路求和式，把 $P_i \cdot 2^{-4\Delta E_i}$ 写成右移 $P_i \gg 4\Delta E_i$，再将与 $i$ 无关的公共因子 $2^{4 E_{\max}^{\text{hi}} - 50}$ 提到求和号外部：
+>      $$\begin{aligned}
+>      \sum_{i=0}^{63} x_i \cdot w_i
+>      &= \sum_{i=0}^{63} P_i \cdot 2^{4\left(E_{\max}^{\text{hi}} - \Delta E_i\right) - 50} \\
+>      &= \sum_{i=0}^{63} \left( P_i \cdot 2^{-4\Delta E_i} \right) \cdot 2^{4 E_{\max}^{\text{hi}} - 50} \\
+>      &= \underbrace{\left( \sum_{i=0}^{63} \left(P_i \gg 4\Delta E_i\right) \right)}_{\text{大加法树求和 } \texttt{sop\_0[37:0]}} \cdot 2^{\,\left(4 E_{\max}^{\text{hi}}\right) - 50}
+>      \end{aligned}$$
+>      其中各部分与硬件的对应关系如下：
+>      - **定点求和项**：$\sum_{i=0}^{63}(P_i \gg 4\Delta E_i) \Longleftrightarrow \texttt{sop\_0[37:0]}$（每路乘积右移 `{exp_sft[2:0], 2'b0}` 即 $4\Delta E_i$ 位对齐后，送入与 INT16 共用的大加法树求和）；
+>      - **还原后真实指数项**：$4 E_{\max}^{\text{hi}} \Longleftrightarrow \texttt{sop\_exp = \{pp\_exp\_d3, 2'b0\}}$（旁路打拍透传的 `pp_exp_d3` 即粗指数 `exp_max` = $E_{\max}^{\text{hi}}$，在输出端尾部补两个 `0` 即乘以 4，随 `sop_0` 一并送往 `CACC`）；
+>      - **全局常数偏置项**：`- 50` 来自两个操作数各自的偏移 `(-15 - 10) × 2 = -50`，是所有通道与周期共有的固定小数点基准，`CMAC`/`CACC` 中间累加无需做减 `50` 运算，待 `CACC` 最终将结果规格化转回 FP16 时再统一按该基准编码即可。
+>    - **5) INT16 vs FP16 在 CMAC 中的核心差异小结**：两者复用同一套 Booth + CSA 乘法/求和主体，但 FP16 多了 4 项配套逻辑——① 入口拆出指数与补 `1` 尾数并将第 15 位清零；② 用 `op_a_dat[15] ^ op_b_dat[15]` 算 `fp16_sign` 并经 `code ^ 3'b111` 变号；③ 乘后按 `exp_sft` 右移对阶对齐（INT16 无移位）；④ 传递 `NaN` 标记并使用 `pp_sign_tag` 补偿。
+
 ---
 
 ## 六、 思考与启发：从 8×8 算子迈向加法树改造
 
 研读完 `conv_8x8_fc_int16` 用例后，请深入思考以下三个问题，这正是通往顶级芯片架构师的核心思考路径：
 
-1. **为什么在 `conv_8x8` 用例中加法树利用率极高？**
+1. **为什么在 `conv_8x8` 用例中计算与加法树利用率较高？**
 
-   - 因为输入通道有 32 个，CACC 的 16-to-1 加法树在两个周期内满载规约 32 个通道的乘积，所有 16 个加法器输入端全都有真实数据参与运算，利用率 100%。
+   - **跨输入通道规约在 `CMAC` 内一拍完成**：在 Full Config 下，`CMAC` 每个 MAC Cell 内部实际具备 **64 个** 16-bit 并行乘法器（`NV_NVDLA_CMAC_CORE_mac.v` 中的 `u_mul_0 ~ u_mul_63`，对应 `1024-bit` 输入位宽）与 CSA 压缩加法树。本案例输入通道为 32 个，**1 个时钟周期内即可全部并行算完并完成跨通道规约**（占用 64 路中的一半，即 50% 算力，与第一章计算的 512 MACs/cycle 一致）。
+   - **跨空间部分和累加在 `CACC` 内并行完成**：`CMAC_A`（8 核）与 `CMAC_B`（8 核）每拍将 **16 个相互独立的输出通道**部分和送入 `CACC`（`NV_NVDLA_CACC_calculator.v`）；`CACC` 并非把这 16 个输出通道加在一起，而是以 **16 路并行累加器**各自独立地与 `abuf` 中的历史部分和相加（在本算子中各累加 64 次），16 核与 16 路累加器全部满载工作。
 2. **如果把这个算子换成 MobileNet 的 Depthwise 卷积，会发生什么？**
 
-   - Depthwise 卷积每个卷积核只有 1 个通道（$C_{in}=1$）；
-   - 在 16 个乘法器中，只有 1 个乘法器在算当前通道，其余 15 个乘法器全被置 0；
-   - 16-to-1 加法树只能把 1 个真实数字与 15 个 0 相加，**整棵加法树的硬件利用率瞬间跌入谷底（仅剩 6.25%）！**
+   - Depthwise 卷积中每个输出通道只依赖 **1 个输入通道（$C_{in}=1$）**，不再需要跨几十个输入通道做求和；
+   - 在 `CMAC` 每个 MAC Cell 内部的 64 路（INT16）或 128 路（INT8）输入通道乘法器中，**每拍只有 1 路乘法器在算当前通道**，其余 63 路（或 127 路）乘法器全部被置 0；
+   - `CMAC` 内部的跨通道归约加法树只能把 1 个有效乘积与一大堆 0 相加，**硬件利用率瞬间跌入谷底（INT16 下仅 1/64 ≈ 1.56%，INT8 下仅 1/128 ≈ 0.78%）！**
 3. **我们的微架构改造突破口在哪里？**
 
-   - 既然 Depthwise 模式下不需要跨 16 个通道做求和，我们为什么不把这棵大树动态打散成 **4 组 4-to-1 小树**，让每一组小树同时去算图像上不同的 4 个像素点？
-   - 只要在 `NV_NVDLA_CACC_calculator.v` 中插入两组 MUX，就能以不到 5% 的面积代价，让硬件利用率从 18.75% 翻 4 倍飙升到 75%！
+   - **核心方案：可重构 `4 × 16-to-1` 小加法树 + “行内 4 相邻像素 × 纵向 16 通道”映射**
+   - **1) `CMAC` 树切分（利用 CSA 压缩树 `l1` 级天然 4 分组截断，改动最小）**：
+     - 在 `NV_NVDLA_CMAC_CORE_mac.v` 中，64 个乘法器 `u_mul_0 ~ u_mul_63` 各自输出一对 `(res_a, res_b)`（即 `Sum` 与 `Carry`），共 **128 个待加数**混入同一棵 CSA 压缩树：`l0` 级（`u_tree_l0n00 ~ l0n15`）每 4 个乘法器一组压成 16 组 `(Sum, Carry)`，`l1` 级进一步合并为 **4 组**（每组恰好覆盖 16 个乘法器，对应 `0~15`、`16~31`、`32~47`、`48~63`）。
+     - 只需在 **`l1` 级输出（4 组、每组 16 乘法器）这一层截断并插入可控 MUX**（由新增模式位 `cfg_is_dw` 控制），即可在“原生 64 乘法器合 1 的普通卷积”与“**4 组独立 16 乘法器小树**的 Depthwise 卷积”之间无缝切换；
+     - 每组 16-to-1 小树使用前 9 个乘法器计算 1 个 $3\times 3$ 卷积窗口，单行有效乘法器达到 $4\times 9 = 36$ 个，整体阵列利用率从 **1.56% 直接飙升到 36/64 = 56.25%（提升 36 倍）**，且完全不破坏原本规整的二叉树布线。
+   - **2) 推荐二维映射方式（“行内 4 相邻像素 × 纵向 16 通道”）**：
+     - **纵向（16 个 MAC Cell）**：`CMAC_A` + `CMAC_B` 的 16 行依然分别负责 **16 个独立输出通道**（32 通道分 2 批），与 `CACC` 原生 16 通道结构天然对齐；
+     - **横向（每行 4 组小树）**：同一行内的 4 组同时计算**同一个通道上水平相邻的 4 个输出像素**。这样不仅**行内 4 组共享同一份 $3\times 3$ 权重**（只需 9 个权重广播即可），而且 4 个水平相邻的 $3\times 3$ 窗口高度重叠，每行每拍只需喂入 **$3\times (4+2) = 18$ 个**输入像素，特征图带宽直接减半。
+   - **3) 前端 `CSC` 与后端 `CACC` 协同配套**：
+     - **`CSC` 侧**：由于 `CBUF` 按通道打包存储而非按 $3\times 3$ 空间窗口存储，可在 `CSC` 内增设轻量级 **3 行滑窗移位寄存器（Line Buffer）**，流式读入特征图后每滑一拍即零重复读取地拼齐 4 个相邻窗口所需的 18 个像素；
+     - **`CACC` 侧**：将每行引出的 4 路结果（共 64 路）送入 `CACC` 对应通道的多像素缓冲槽位（$3\times 3$ 已在 1 拍内加完，无需跨拍部分和累加），随后分拍经 `dbuf` 吐给 `SDP` 写回。
