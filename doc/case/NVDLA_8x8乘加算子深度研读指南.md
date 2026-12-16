@@ -399,7 +399,14 @@ dump_mem 0x80400000 0x20 ...   # 比对 32 字节 Golden 结果
    - **Bank 分配与实际占用**：寄存器配置 `D_BANK_0 = 0x20001`（`N-1` 编码，见 `NV_NVDLA_CDMA_wt.v` L3111/3117），每个 Bank 包含 **256 个 entry（32KB 容量）**（`CBUF_ENTRY_PER_BANK = 256`）：
      - **特征图区**：划拨 **$1+1=2$ 个 Bank（Bank 0~1，可用地址范围 `0 ~ 511`）**；本算子 4KB 特征图**实际仅占用 `0 ~ 31` 共 32 个 entry**（其余 `32 ~ 511` 空闲未用）；
      - **权重区**：划拨 **$2+1=3$ 个 Bank（Bank 2~4，可用地址范围 `512 ~ 1279`）**；权重从 **CBUF 地址 `512`（`0x200`）** 起始连续写入，64KB 权重**实际占用 `512 ~ 1023` 共 512 个 entry**（其余 `1024 ~ 1279` 空闲未用）；
-   - **CSC 就绪通知**：权重写入片上 CBUF 的同时，CDMA 权重引擎通过 **`cdma2sc_wt_updt`** 脉冲，并携带 **`cdma2sc_wt_entries[11:0]`** 和 **`cdma2sc_wt_kernels[13:0]`** 状态总线向后级 CSC 调度器同步进度。CSC 据此确认权重已经在片内就绪，随后启动向 CMAC 阵列的分发发射。
+   - **双向 Credit 协同机制（防读空 / 防写爆覆盖）**：CBUF 本身是一块纯片上 SRAM 池，没有自带硬件握手流控，因此 `CDMA`（生产者）与 `CSC`（消费者）之间通过按数据流方向划分的**双向 Credit 计数闭环**进行同步（特征图与权重各有独立通道）：
+     - **正向 Credit（顺数据流 `CDMA -> CSC`，通知“有货可读”）**：
+       - 权重写入片上 CBUF 的同时，CDMA 权重引擎通过 **`cdma2sc_wt_updt`** 脉冲，携带 **`cdma2sc_wt_entries[11:0]`**（新增占用 Entry 数）和 **`cdma2sc_wt_kernels[13:0]`**（新增就绪卷积核数）上报给 CSC（特征图侧同理走 `cdma2sc_dat_updt` + `cdma2sc_dat_slices`）。
+       - **CSC 侧维护“当前可读数据量”**（`NV_NVDLA_CSC_sg.v` 中的 `kernels_avl` / `slices_avl`）：收到 `cdma2sc_*_updt` 时累加对应计数，凑够当前计算组所需数量后立即启动从 CBUF 读数并向 CMAC 发射（实现**边搬边算**）；消费释放时再扣减该计数。
+     - **反向 Credit（逆数据流 `CSC -> CDMA`，通知“有空位可写”）**：
+       - 当 CSC 确认某一批数据已全部读出送往 CMAC 且不再复用时（`NV_NVDLA_CSC_wl.v` / `NV_NVDLA_CSC_sg.v`），拉高 **`sc2cdma_wt_updt`**（特征图侧为 `sc2cdma_dat_updt`）脉冲，将释放掉的 **`sc2cdma_wt_entries[11:0]`** 归还给 CDMA。
+       - **CDMA 侧维护“已占用 + 在途预订空间”**（`NV_NVDLA_CDMA_wt.v` 中的 `wt_data_onfly + wt_data_stored + wt_data_avl`）：每发 DDR 读请求则增加 `onfly`，上报 `cdma2sc_wt_updt` 后转入 `wt_data_avl`；收到 `sc2cdma_wt_updt` 后执行 **`wt_data_avl -= sc_wt_entries`** 释放额度。CDMA 每次发读请求前检查“已占用总量 < 软件划拨的 Bank 总容量”，满额即反压暂停搬运，防止覆盖未算完的旧数据。
+     - **本用例表现**：`conv_8x8_fc_int16` 划拨的 CBUF 容量（特征图 512 Entry / 权重 768 Entry）大于实际占用（32 / 512 Entry），整层可一次性装入，因此正向 Credit 主要用于触发“边搬边算”流水启动，反向 Credit 不会触发写满反压（仅在算完后释放计数）。
 
 ### 2.3 CBUF 全局地址分布与 Bank 划分全景图
 
