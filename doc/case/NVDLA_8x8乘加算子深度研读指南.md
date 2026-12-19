@@ -86,8 +86,9 @@ cong
 │       │          ▼                                            │        │           │       │
 │       │     ┌──────────┐                                      │        │           │       │
 │       │◄───►│   CACC   │     ┌───────(WDMA: out)──────────────►│        │           │       │
-│       │     └────┬─────┘     │  ┌────(RDMA: param/bypass)─────┤        │           │       │
-│       │          │           │  │                             └────────┘           │       │
+│       │     │  (abuf)  │     │  ┌────(RDMA: param/bypass)─────┤        │           │       │
+│       │     └────┬─────┘     │  │                             └────────┘           │       │
+│       │          │           │  │                                                  │       │
 │       │          ▼           │  │                                                  │       │
 │       │     ┌──────────┐     │  │                                                  │       │
 │       │◄───►│   SDP    ├─────┘  │                                                  │       │
@@ -98,7 +99,7 @@ cong
 > 📌 **架构图关键细节说明**：
 >
 > - **控制面（左侧 `CSB`）**：`CBUF` 是纯片上 SRAM 缓冲池，不挂接 `CSB`，其 Data/Weight Bank 划分由 `CDMA` 与 `CSC` 协同配置；`CSB` 对 `MCIF` 的连接用于配置各访存通道的仲裁权重（`reg2dp_rd_weight_*`）。
-> - **计算面（中间主干）**：`CMAC` 内部拆分为 **`CMAC_A` 与 `CMAC_B`** 两半并行计算；`CSC -> CDMA` 之间在硬件上还存在 CBUF entry 释放/空满流控同步（本图聚焦主数据流向，省略流控虚线）。
+> - **计算面（中间主干）**：`CMAC` 内部拆分为 **`CMAC_A` 与 `CMAC_B`** 两半并行计算；`CACC` 内部包含部分和累加缓冲 **`abuf`**，用于暂存并累加跨周期的部分和结果。流控方面：`CDMA <-> CSC` 之间通过双向 Credit 协同（`cdma2sc_*_updt` / `sc2cdma_*_updt`），`CACC -> CSC` 之间通过反向 Credit（`accu2sc_credit_vld/size`）防止写爆 `abuf`，`CACC -> SDP` 之间采用标准 `valid/ready` 握手（本图聚焦主数据流向，省略流控虚线）。
 > - **访存面（右侧 `MCIF <-> DDR`）**：`CDMA` 经 `MCIF` 仅做只读搬运（分特征图 `cdma_dat` 与权重 `cdma_wt` 两路）；`SDP` 支持经 `MCIF` 双向访存（`WDMA` 写回输出特征图；`RDMA` 用于读取 Bias/BN/EW 参数或第二路特征图，本例 `conv_8x8_fc_int16` 中 `SDP_RDMA` 关闭）。
 
 ### 2. 端到端六步曲时序流
@@ -651,9 +652,10 @@ dump_mem 0x80400000 0x20 ...   # 比对 32 字节 Golden 结果
 >      将括号内乘以 $2^{10}$ 化为整数尾数 $\tilde{M} = 2^{10} + M$（补回隐含 `1`，对应 `NV_NVDLA_CMAC_CORE_active.v` L29213~29215），同时外部乘以 $2^{-10}$ 保持数值不变，并合入指数项（$2^{-10}\cdot 2^{E-15} = 2^{E-25}$）：
 >      $$x_i = (-1)^{S_{x,i}} \cdot \underbrace{\left[\left(1 + M_{x,i} \cdot 2^{-10}\right) \cdot 2^{10}\right]}_{\tilde{M}_{x,i} = 2^{10} + M_{x,i}} \cdot \left(2^{-10} \cdot 2^{E_{x,i} - 15}\right) = (-1)^{S_{x,i}} \cdot \tilde{M}_{x,i} \cdot 2^{E_{x,i} - 25}$$
 >      同理 $w_i = (-1)^{S_{w,i}} \cdot \tilde{M}_{w,i} \cdot 2^{E_{w,i} - 25}$。
->    - **2) 指数拆分（高 3 位粗指数 + 低 2 位左移进尾数）**：将 5-bit 指数拆为 $E = 4 E^{\text{hi}} + E^{\text{lo}}$（$E^{\text{hi}}=E[4:2]$，$E^{\text{lo}}=E[1:0]\in\{0,1,2,3\}$），并把低 2 位在乘前左移进尾数（$\widehat{M} = \tilde{M} \cdot 2^{E^{\text{lo}}}$，`mts_sft[14:0]`）：
+>    - **2) 指数拆分（高 3 位粗指数 + 低 2 位左移进尾数，完成 11-bit $\to$ 16-bit 拓展）**：将 5-bit 指数拆为 $E = 4 E^{\text{hi}} + E^{\text{lo}}$（$E^{\text{hi}}=E[4:2]$，$E^{\text{lo}}=E[1:0]\in\{0,1,2,3\}$），并把低 2 位在乘前左移进尾数（$\widehat{M} = \tilde{M} \cdot 2^{E^{\text{lo}}}$）：
+>      - **位宽逐级拓展**：11-bit 有效尾数补前导 `0` 先组成 12-bit `mts_ori[11:0] = {2'b1, M[9:0]}`；左移 `E[1:0]`（最多 3 位，即 $\times 8$）后，有效数据占 14-bit（`bit[13:0]`），连同前导 `0` 形成 15-bit `mts_sft[14:0]`（`bit[14]` 恒为 `0`）；随后在 `active` 输出端由第 16 位暂存符号位 `{S, mts_sft[14:0]}`。
 >      $$x_i = (-1)^{S_{x,i}} \cdot \widehat{M}_{x,i} \cdot 2^{4 E_{x,i}^{\text{hi}} - 25}, \qquad w_i = (-1)^{S_{w,i}} \cdot \widehat{M}_{w,i} \cdot 2^{4 E_{w,i}^{\text{hi}} - 25}$$
->    - **3) 单路乘法（第 15 位清零 + Booth 编码异或变号）**：入口先用原 `bit[15]` 异或算出乘积符号 $S_i = S_{x,i} \oplus S_{w,i}$（`fp16_sign`），再把送入 Booth 的 `bit[15]` 清零确保按无符号正整数乘。当 $S_i=1$ 时，将 3-bit Booth 编码 `^ 3'b111` 即可使每项系数 $d_k \to -d_k$，直接输出负补码尾数乘积 $P_i = (-1)^{S_i} \cdot (\widehat{M}_{x,i} \cdot \widehat{M}_{w,i})$：
+>    - **3) 单路乘法（第 15 位清零补成 16-bit 无符号正数 + Booth 编码异或变号）**：进入 `MAC_mul.v` 后先用原 `bit[15]` 异或算出乘积符号 $S_i = S_{x,i} \oplus S_{w,i}$（`fp16_sign`），再把送入 Booth 的 `bit[15]` 强制清零（`op_a_cur_dat = {(~cfg_is_fp16_d1[0] & op_a_dat[15]), op_a_dat[14:0]}`），使 16-bit 操作数最高位为 `0`、按无符号正整数相乘。当 $S_i=1$ 时，将 3-bit Booth 编码 `^ 3'b111` 即可使每项系数 $d_k \to -d_k$，直接输出负补码尾数乘积 $P_i = (-1)^{S_i} \cdot (\widehat{M}_{x,i} \cdot \widehat{M}_{w,i})$：
 >      $$x_i \cdot w_i = P_i \cdot 2^{4 E_{\text{sum},i}^{\text{hi}} - 50}, \qquad E_{\text{sum},i}^{\text{hi}} = E_{x,i}^{\text{hi}} + E_{w,i}^{\text{hi}}$$
 >    - **4) 64 路对阶右移与 CSA 大树求和**：`u_exp` 找出最大粗指数 $E_{\max}^{\text{hi}} = \max_{0\le i\le 63} E_{\text{sum},i}^{\text{hi}}$，并算出每路与最大值的差值 $\Delta E_i = E_{\max}^{\text{hi}} - E_{\text{sum},i}^{\text{hi}} \ge 0$（即源码里的 `exp_sft`）。移项可得：
 >      $$E_{\text{sum},i}^{\text{hi}} = E_{\max}^{\text{hi}} - \Delta E_i \quad \Longrightarrow \quad 2^{4 E_{\text{sum},i}^{\text{hi}} - 50} = 2^{-4\Delta E_i} \cdot 2^{4 E_{\max}^{\text{hi}} - 50}$$
